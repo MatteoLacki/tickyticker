@@ -13,7 +13,9 @@ authors = [{ name = "tickyticker contributors" }]
 dependencies = [
     "numba>=0.60",
     "numpy>=2.0",
-    "opentimspy>=1.2.0",
+    # OpenTIMS.sum_intensity_in_tof_ranges is not released yet: until it is, take it
+    # from the branch that adds it (https://github.com/michalsta/opentims/pull/50).
+    "opentimspy @ git+https://github.com/michalsta/opentims.git@tof-range-sums",
 ]
 [project.optional-dependencies]
 dev = ["matplotlib>=3.8"]

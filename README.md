@@ -14,6 +14,12 @@ python -m pip install -e .
 python -m pip install -e ".[dev]"
 ```
 
+The split-line TIC pass needs `OpenTIMS.sum_intensity_in_tof_ranges`, which is
+not in an opentimspy release yet; `pyproject.toml` takes opentimspy from the
+opentims branch that adds it (`tof-range-sums`, opentims PR #50). pip builds it
+from source, so installing needs a C++ compiler and the Python headers (on
+Debian/Ubuntu: `clang` or `g++`, and `python3-dev`).
+
 ## Charge-region analysis
 
 ```bash
@@ -76,12 +82,16 @@ events and sum event intensity below and on/above the fitted line:
 below-line-tic data/G260811_092_Slot2-1_1_24990.d \
   --line-json results/hela_092/charge_border_line.json \
   --output results/hela_092/below_line_tic.json \
-  --min-intensity 30 \
-  --threads 3
+  --min-intensity 30
 ```
 
-This second pass is Numba-parallel over scans and uses the first-frame
-calibrated TOF-to-m/z lookup. `below_line_tic.json` records both TIC totals,
+This second pass turns the line into a TOF range per scan (using the
+first-frame calibrated m/z-to-TOF conversion) and lets opentimspy decompress
+and sum the frames in C++ threads, without storing any peaks
+(`OpenTIMS.sum_intensity_in_tof_ranges`). `--worker-processes` sets how many
+threads (default 12); `--threads` is accepted but no longer used. The raw TIC
+of each frame counts every peak in the m/z window, while the below/above sums
+count only peaks of at least `--min-intensity`. `below_line_tic.json` records both TIC totals,
 the intensity threshold, line intercept and slope, m/z range, frame stride,
 thread count, visited MS1 frames, and runtime. Python callers can avoid the
 JSON round trip and call `analyse_line_tic()` directly for a `LineTicResult`.

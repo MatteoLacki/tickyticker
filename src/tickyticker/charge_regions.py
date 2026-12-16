@@ -6,6 +6,7 @@ from time import perf_counter
 
 import argparse
 import json
+import math
 import multiprocessing as mp
 import threading
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -35,15 +36,20 @@ _COLUMNS = ("scan", "tof", "intensity")
 _FINE_MZ_BIN_WIDTH = 1.0 / 12.0
 _ISOTOPE_BIN_STEPS = np.array([12, 6, 4], dtype=np.int64)
 
-# Per-frame fetch+decompress (opentimspy's open-source reader, no Bruker bridge)
-# is single-core CPU-bound and dominates wall time (~78% of it, measured); the
+# analyse(): per-frame fetch+decompress (opentimspy's open-source reader, no
+# Bruker bridge) is single-core CPU-bound and dominates wall time (~78% of it, measured); the
 # numba-parallel kernels below barely benefit from more intra-frame threads
 # (measured flat from 1 to 24 threads on an 8000+-frame dataset). Splitting
 # frames across worker *processes* instead (bypassing the GIL, unlike threads)
 # gave a near-linear speedup up to this many workers on a 32-core machine
 # before diminishing returns set in. Deliberately conservative (not the
 # measured 16-24 sweet spot) since this runs on a shared server.
+# analyse_line_tic() does not use processes: opentimspy decompresses and sums
+# its frames in C++ threads, and uses this many of them.
 _DEFAULT_WORKER_PROCESSES = 12
+# analyse_line_tic hands frames to opentimspy in blocks this size, contiguous and
+# in file order, so that it can report progress between them.
+_LINE_TIC_BLOCK_FRAMES = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,66 +433,36 @@ def fit_alpha_separator_line(
     return intercept, slope, boundary_mz, boundary_mobility
 
 
-@njit(cache=True, parallel=True)
-def _sum_line_sides_frame(
-    scan: np.ndarray,
-    tof: np.ndarray,
-    intensity: np.ndarray,
-    critical_tof: np.ndarray,
-    direction: float,
-    tof_lo: float,
-    tof_hi: float,
-    min_intensity: float,
-    partial_below_tic: np.ndarray,
-    partial_above_tic: np.ndarray,
-) -> None:
-    """Sum filtered raw intensity on both line sides, parallel over scans.
+def _line_tof_ranges(
+    critical_tof: np.ndarray, slope: float, tof_lo: float, tof_hi: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-scan half-open TOF ranges below and above the line, inside [tof_lo, tof_hi).
 
-    critical_tof[scan] is the exact raw tof value where the fitted
-    mobility = intercept + slope*mz line crosses that scan's exact mobility
-    (both converted once, outside this kernel, via the real tof<->m/z and
-    scan<->mobility calibration). Comparing each peak's own tof directly
-    against it needs no per-peak m/z binning, Bruker conversion, or
-    bin-center rounding.
+    Returns (start, stop), each of shape (2, n_scans): row 0 is below the line, row 1
+    above it, as OpenTIMS.sum_intensity_in_tof_ranges takes them. Together the two rows
+    cover [tof_lo, tof_hi) exactly once on every scan, so their unthresholded sums add
+    up to the raw TIC of that m/z window.
 
-    A precomputed (tof, scan) boolean lookup table was tried instead of this
-    arithmetic and gave bit-identical results, but was consistently slower
-    (~25-30% in benchmarking): at ~190MB it doesn't fit cache, so a per-peak
-    lookup is a near-random main-memory access, whereas critical_tof[scan] is
-    loaded once per scan and stays hot for every peak in it.
+    critical_tof[scan] is the exact raw TOF where the fitted mobility = intercept +
+    slope*mz line crosses that scan's mobility. A peak is below the line iff
+    (tof - critical_tof[scan]) * sign(slope) > 0. TOFs are integers, so that is
+    tof >= floor(crit) + 1 for slope > 0 and tof < ceil(crit) for slope < 0, and the
+    window is tof >= ceil(tof_lo), tof < ceil(tof_hi). A NaN crit compares false: the
+    whole scan is above the line.
     """
-    if scan.size == 0:
-        return
-    starts = np.full(critical_tof.size, -1, dtype=np.int64)
-    stops = np.full(critical_tof.size, -1, dtype=np.int64)
-    previous_scan = scan[0]
-    starts[previous_scan] = 0
-    for peak_index in range(1, scan.size):
-        current_scan = scan[peak_index]
-        if current_scan != previous_scan:
-            stops[previous_scan] = peak_index
-            starts[current_scan] = peak_index
-            previous_scan = current_scan
-    stops[previous_scan] = scan.size
-    for scan_number in prange(critical_tof.size):
-        start = starts[scan_number]
-        if start < 0:
-            continue
-        below_total = np.uint64(0)
-        above_total = np.uint64(0)
-        crit = critical_tof[scan_number]
-        for peak_index in range(start, stops[scan_number]):
-            if intensity[peak_index] < min_intensity:
-                continue
-            peak_tof = tof[peak_index]
-            if peak_tof < tof_lo or peak_tof >= tof_hi:
-                continue
-            if (peak_tof - crit) * direction > 0.0:
-                below_total += np.uint64(intensity[peak_index])
-            else:
-                above_total += np.uint64(intensity[peak_index])
-        partial_below_tic[scan_number] += below_total
-        partial_above_tic[scan_number] += above_total
+    lo, hi = math.ceil(tof_lo), math.ceil(tof_hi)
+    with np.errstate(invalid="ignore"):
+        if slope > 0.0:
+            split = np.floor(critical_tof) + 1.0       # below: split <= tof
+            split = np.where(np.isnan(split), hi, np.clip(split, lo, hi)).astype(np.int64)
+            below = (split, np.full_like(split, hi))
+            above = (np.full_like(split, lo), split)
+        else:
+            split = np.ceil(critical_tof)              # below: tof < split
+            split = np.where(np.isnan(split), lo, np.clip(split, lo, hi)).astype(np.int64)
+            below = (np.full_like(split, lo), split)
+            above = (split, np.full_like(split, hi))
+    return np.vstack([below[0], above[0]]), np.vstack([below[1], above[1]])
 
 
 def _split_frame_indices(n_frames: int, n_chunks: int) -> list[np.ndarray]:
@@ -572,35 +548,6 @@ def _worker_pool(max_workers: int):
         pool.shutdown(wait=True)
 
 
-def _line_tic_chunk_worker(args: tuple) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute below/above/raw per-frame TIC for one chunk of frames, in its own process."""
-    (
-        dataset_path, frame_ids, indices, critical_tof, direction, tof_lo, tof_hi, min_intensity,
-    ) = args
-    if not opentimspy.bruker_bridge_present:
-        opentimspy.setup_opensource()
-    set_num_threads(1)
-    below_chunk = np.zeros(indices.size, dtype=np.uint64)
-    above_chunk = np.zeros(indices.size, dtype=np.uint64)
-    raw_chunk = np.zeros(indices.size, dtype=np.uint64)
-    partial_below = np.zeros(critical_tof.size, dtype=np.uint64)
-    partial_above = np.zeros(critical_tof.size, dtype=np.uint64)
-    with OpenTIMS(dataset_path) as dataset:
-        for position, frame in enumerate(dataset.query_iter(frame_ids, columns=_COLUMNS)):
-            partial_below.fill(0)
-            partial_above.fill(0)
-            _sum_line_sides_frame(
-                frame["scan"], frame["tof"], frame["intensity"],
-                critical_tof, direction, tof_lo, tof_hi, min_intensity,
-                partial_below, partial_above,
-            )
-            below_chunk[position] = partial_below.sum(dtype=np.uint64)
-            above_chunk[position] = partial_above.sum(dtype=np.uint64)
-            in_mz_range = (frame["tof"] >= tof_lo) & (frame["tof"] < tof_hi)
-            raw_chunk[position] = frame["intensity"][in_mz_range].sum(dtype=np.uint64)
-    return indices, below_chunk, above_chunk, raw_chunk
-
-
 def analyse_line_tic(
     dataset_path: Path | str,
     *,
@@ -618,14 +565,14 @@ def analyse_line_tic(
 ) -> LineTicResult:
     """Return thresholded MS1 TIC below and on/above a fitted line.
 
-    Frame fetch+decompress dominates wall time and is single-core CPU-bound
-    (measured), so with worker_processes > 1 the frames are split across that
-    many worker processes (each with its own OpenTIMS handle), bypassing the
-    GIL; each worker pins its internal numba kernel to one thread to avoid
-    oversubscribing the machine, ignoring `threads` (which only matters for
-    the worker_processes=1 fallback path, and was measured to barely matter
-    there either - it's intra-frame parallelism over a per-frame bottleneck
-    that isn't the compute step).
+    Per MS1 frame: intensity summed over peaks of at least min_intensity below the
+    line, the same on/above it, and the raw TIC (every peak in the m/z window, no
+    threshold). The frames are decompressed and summed in C++ by opentimspy's
+    OpenTIMS.sum_intensity_in_tof_ranges, on worker_processes threads (the name
+    predates the threaded implementation; it is opentimspy's global thread count,
+    set here). Frames go in in contiguous blocks, read in file order, so progress
+    can be reported between them. `threads` is no longer used; it is accepted so
+    existing callers keep working.
     """
     dataset_path = Path(dataset_path)
     if threads < 1 or frame_stride < 1:
@@ -644,10 +591,15 @@ def analyse_line_tic(
     if not dataset_path.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {dataset_path}")
 
-    set_num_threads(threads)
+    if not hasattr(OpenTIMS, "sum_intensity_in_tof_ranges"):
+        raise RuntimeError(
+            "This needs opentimspy with OpenTIMS.sum_intensity_in_tof_ranges "
+            "(opentims branch tof-range-sums, or a release that includes it)."
+        )
     started = perf_counter()
     if not opentimspy.bruker_bridge_present:
         opentimspy.setup_opensource()
+    opentimspy.set_num_threads(worker_processes)
     with OpenTIMS(dataset_path) as dataset:
         ms1_frames, retention_times = _selected_ms1_frames(
             dataset, rt_min, rt_max, frame_stride
@@ -661,7 +613,7 @@ def analyse_line_tic(
         )
         # The fitted line crosses each scan's exact mobility at exactly one m/z;
         # convert that critical m/z to tof once per scan (not per peak, and with
-        # no m/z-bin rounding) so the hot loop is a plain tof comparison.
+        # no m/z-bin rounding), so each scan's two sides are plain tof ranges.
         critical_mz_values = (scan_mobility_values - intercept) / slope
         critical_tof_values = dataset.mz_to_tof_frame_sorted(
             critical_mz_values,
@@ -669,58 +621,30 @@ def analyse_line_tic(
         ).astype(np.float64)
         critical_tof = np.zeros(dataset.max_scan + 1, dtype=np.float64)
         critical_tof[scan_numbers] = critical_tof_values
-        direction = 1.0 if slope > 0.0 else -1.0
         tof_bounds = dataset.mz_to_tof_frame_sorted(
             np.array([mz_min, mz_max], dtype=np.float64),
             np.full(2, ms1_frames[0], dtype=np.uint32),
         )
-        tof_lo, tof_hi = float(tof_bounds[0]), float(tof_bounds[1])
+        tof_start, tof_stop = _line_tof_ranges(
+            critical_tof, slope, float(tof_bounds[0]), float(tof_bounds[1])
+        )
 
-    below_per_frame = np.zeros(ms1_frames.size, dtype=np.uint64)
-    above_per_frame = np.zeros(ms1_frames.size, dtype=np.uint64)
-    raw_per_frame = np.zeros(ms1_frames.size, dtype=np.uint64)
-
-    if worker_processes <= 1:
-        with OpenTIMS(dataset_path) as dataset:
-            partial_below_tic = np.zeros(critical_tof.size, dtype=np.uint64)
-            partial_above_tic = np.zeros(critical_tof.size, dtype=np.uint64)
-            for frame_number, frame in enumerate(
-                dataset.query_iter(ms1_frames, columns=_COLUMNS), start=1
-            ):
-                partial_below_tic.fill(0)
-                partial_above_tic.fill(0)
-                _sum_line_sides_frame(
-                    frame["scan"], frame["tof"], frame["intensity"],
-                    critical_tof, direction, tof_lo, tof_hi, min_intensity,
-                    partial_below_tic, partial_above_tic,
-                )
-                result_index = frame_number - 1
-                below_per_frame[result_index] = partial_below_tic.sum(dtype=np.uint64)
-                above_per_frame[result_index] = partial_above_tic.sum(dtype=np.uint64)
-                # Raw means unthresholded, but uses the same requested m/z range.
-                in_mz_range = (frame["tof"] >= tof_lo) & (frame["tof"] < tof_hi)
-                raw_per_frame[result_index] = frame["intensity"][in_mz_range].sum(dtype=np.uint64)
-                if progress is not None and frame_number % 100 == 0:
-                    progress(f"Processed {frame_number}/{ms1_frames.size} MS1 frames")
-    else:
-        chunks = _split_frame_indices(ms1_frames.size, worker_processes)
-        tasks = [
-            (dataset_path, ms1_frames[indices], indices, critical_tof, direction, tof_lo, tof_hi, min_intensity)
-            for indices in chunks
-        ]
+        sums = np.zeros((ms1_frames.size, 2, 2), dtype=np.uint64)
         if progress is not None:
-            progress(f"Processing {ms1_frames.size} MS1 frames across {len(tasks)} workers")
-        completed_frames = 0
-        with _worker_pool(len(tasks)) as pool:
-            futures = [pool.submit(_line_tic_chunk_worker, task) for task in tasks]
-            for future in as_completed(futures):
-                indices, below_chunk, above_chunk, raw_chunk = future.result()
-                below_per_frame[indices] = below_chunk
-                above_per_frame[indices] = above_chunk
-                raw_per_frame[indices] = raw_chunk
-                if progress is not None:
-                    completed_frames += indices.size
-                    progress(f"Processed {completed_frames}/{ms1_frames.size} MS1 frames")
+            progress(f"Processing {ms1_frames.size} MS1 frames on {worker_processes} threads")
+        for start in range(0, ms1_frames.size, _LINE_TIC_BLOCK_FRAMES):
+            stop = min(start + _LINE_TIC_BLOCK_FRAMES, ms1_frames.size)
+            sums[start:stop] = dataset.sum_intensity_in_tof_ranges(
+                ms1_frames[start:stop], tof_start, tof_stop, min_intensity
+            )
+            if progress is not None:
+                progress(f"Processed {stop}/{ms1_frames.size} MS1 frames")
+
+    below_per_frame = sums[:, 0, 0].copy()
+    above_per_frame = sums[:, 1, 0].copy()
+    # Raw means unthresholded, but uses the same requested m/z range: the two
+    # sides cover that window exactly once, so their unthresholded sums are it.
+    raw_per_frame = sums[:, 0, 1] + sums[:, 1, 1]
 
     result = LineTicResult(
         tic_below_line=int(below_per_frame.sum(dtype=np.uint64)),
@@ -740,7 +664,7 @@ def analyse_line_tic(
         frame_stride=frame_stride,
         visited_ms1_frames=int(ms1_frames.size),
         runtime_seconds=perf_counter() - started,
-        effective_threads=worker_processes if worker_processes > 1 else int(get_num_threads()),
+        effective_threads=worker_processes,
     )
     if progress is not None:
         progress("TIC analysis complete")
@@ -1220,13 +1144,12 @@ def tic_main() -> None:
     parser.add_argument("--line-json", type=Path, required=True, help="charge_border_line.json from charge-regions.")
     parser.add_argument("--output", type=Path, required=True, help="Output JSON file.")
     parser.add_argument("--min-intensity", type=float, default=0.0)
-    parser.add_argument("--threads", type=int, default=3)
+    parser.add_argument("--threads", type=int, default=3, help="Accepted for compatibility; no longer used.")
     parser.add_argument("--frame-stride", type=int, default=1)
     parser.add_argument("--rt-min", type=float, default=0.0, help="Minimum retention time in seconds.")
     parser.add_argument("--rt-max", type=float, default=np.inf, help="Maximum retention time in seconds (default: inf).")
     parser.add_argument("--worker-processes", type=int, default=_DEFAULT_WORKER_PROCESSES,
-                         help="Frame fetch+decompress dominates wall time and barely benefits from --threads; "
-                              "split frames across this many worker processes instead (default: %(default)s).")
+                         help="Threads opentimspy decompresses and sums frames on (default: %(default)s).")
     args = parser.parse_args()
     output = sum_below_line(
         args.dataset,
