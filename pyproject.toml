@@ -13,9 +13,10 @@ authors = [{ name = "tickyticker contributors" }]
 dependencies = [
     "numba>=0.60",
     "numpy>=2.0",
-    # OpenTIMS.sum_intensity_in_tof_ranges is not released yet: until it is, take it
-    # from the branch that adds it (https://github.com/michalsta/opentims/pull/50).
-    "opentimspy @ git+https://github.com/michalsta/opentims.git@tof-range-sums",
+    # OpenTIMS.sum_intensity_in_tof_ranges is merged into opentims master
+    # (https://github.com/michalsta/opentims/pull/50) but not released: until
+    # 1.3.0 is on PyPI, take the merge commit, which cannot move or vanish.
+    "opentimspy @ git+https://github.com/michalsta/opentims.git@473bb1a6ce729b196e737c26f9bbdbc82934c5da",
 ]
 [project.optional-dependencies]
 dev = ["matplotlib>=3.8"]

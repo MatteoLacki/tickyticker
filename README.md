@@ -16,7 +16,7 @@ python -m pip install -e ".[dev]"
 
 The split-line TIC pass needs `OpenTIMS.sum_intensity_in_tof_ranges`, which is
 not in an opentimspy release yet; `pyproject.toml` takes opentimspy from the
-opentims branch that adds it (`tof-range-sums`, opentims PR #50). pip builds it
+opentims commit that merged it (opentims PR #50) until 1.3.0 is released. pip builds it
 from source, so installing needs a C++ compiler and the Python headers (on
 Debian/Ubuntu: `clang` or `g++`, and `python3-dev`).
 
